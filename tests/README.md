@@ -10,6 +10,7 @@
 | `policy_api.py` | Policy engine over HTTP: every allow / confirm / deny path, double approve, rules + hot reload, invalid YAML, audit | running `server.py` |
 | `apps_api.py` | Application status: up / down / degraded verdicts (process, service, port, URL), validation, `app_status`; `app_open` / `app_register` ask first and refuse unknown apps | running `server.py` |
 | `linux_ssh.py` | Linux over SSH end to end: a real SSH server (`fake_ssh_server.py`) runs the exact script against recorded Linux data (`fixtures/linux`); results, shapes, sudo, sign-in / connection errors, reconnect | nothing |
+| `remote_accuracy.py` | The WinRM scripts' NUMBERS against psutil on this PC: CPU % under a known load, busiest processes, app CPU, memory, disk, uptime, process count, network throughput during a download | Windows, internet (Cloudflare speed-test file) |
 | `remote_scripts.py` | Every WinRM PowerShell script, run locally, returns the same JSON shape as the local tools; real start/stop | Windows |
 
 The tests toggle the harmless `wcncsvc` service and leave it stopped.

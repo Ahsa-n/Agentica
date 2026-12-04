@@ -192,6 +192,79 @@ function Get-AgSvc([string]$n) {
 }
 """
 
+# Rates (CPU %, per-process CPU %, network bytes/s) need two samples and the time between them. The obvious
+# single-shot sources are unreliable on a remote machine: Win32_Processor.LoadPercentage is often empty (read as
+# 0) and the Win32_PerfFormattedData_* classes return 0 on a first query, or nothing at all where the WMI
+# performance classes are not registered. These helpers sample twice instead, the way psutil does locally:
+#   whole-machine CPU  : kernel32 GetSystemTimes (idle / kernel / user), like Task Manager
+#   per-process CPU    : Get-Process TotalProcessorTime
+#   network throughput : .NET per-adapter byte counters
+# None of them depend on WMI performance counters or on the display language.
+_SAMPLER = r"""
+if (-not ('AgSys' -as [type])) {
+  try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class AgSys {
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+  public static long[] Times() {
+    long i, k, u;
+    if (!GetSystemTimes(out i, out k, out u)) return null;
+    return new long[] { i, k, u };
+  }
+}
+'@ -ErrorAction Stop
+  } catch { }
+}
+function Get-AgSample([switch]$Procs, [switch]$Net, $Only) {
+  $s = @{ at = [DateTime]::UtcNow.Ticks; sys = $null; procs = @{}; names = @{}; ws = @{}; rx = 0.0; tx = 0.0 }
+  if ('AgSys' -as [type]) { $s.sys = [AgSys]::Times() }
+  if ($Procs) {
+    $list = if ($Only) { @($Only | ForEach-Object { Get-Process -Id $_.Id -ErrorAction SilentlyContinue }) } else { @(Get-Process) }
+    foreach ($p in $list) {
+      if ($p.Id -eq 0) { continue }                                  # the Idle "process"
+      $t = $p.TotalProcessorTime
+      if ($t -ne $null) { $s.procs[$p.Id] = $t.Ticks } else { $s.procs[$p.Id] = $null }   # $null: access denied
+      $s.names[$p.Id] = $p.ProcessName
+      $s.ws[$p.Id] = [double]$p.WorkingSet64
+    }
+  }
+  if ($Net) {
+    foreach ($i in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+      if ($i.OperationalStatus -ne 'Up' -or $i.NetworkInterfaceType -eq 'Loopback' -or $i.NetworkInterfaceType -eq 'Tunnel') { continue }
+      try { $st = $i.GetIPStatistics(); $s.rx += [double]$st.BytesReceived; $s.tx += [double]$st.BytesSent } catch { }
+    }
+  }
+  $s
+}
+function Wait-AgInterval($a, [int]$ms) {      # sleep until $ms after sample $a (work done in between counts)
+  $left = $ms - ([DateTime]::UtcNow.Ticks - $a.at) / 10000
+  if ($left -gt 0) { Start-Sleep -Milliseconds ([int]$left) }
+}
+function Get-AgCpu($a, $b) {                  # whole-machine CPU % between two samples
+  if ($a.sys -and $b.sys) {
+    $idle = [double]($b.sys[0] - $a.sys[0])
+    $all  = [double](($b.sys[1] - $a.sys[1]) + ($b.sys[2] - $a.sys[2]))   # kernel time includes idle time
+    if ($all -gt 0) { return [math]::Round([math]::Max(0.0, [math]::Min(100.0, (1 - $idle / $all) * 100)), 1) }
+  }
+  $l = [double]((Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average)   # fallback
+  [math]::Round($l, 1)
+}
+function Get-AgProcCpu($a, $b, [int]$logical) {   # pid -> CPU % of the whole machine (like Task Manager)
+  $out = @{}
+  $wall = [double]($b.at - $a.at) * [math]::Max($logical, 1)
+  if ($wall -le 0) { return $out }
+  foreach ($id in $b.procs.Keys) {
+    $t1 = $b.procs[$id]; $t0 = $a.procs[$id]
+    if ($t1 -ne $null -and $t0 -ne $null) { $out[$id] = [math]::Max(0.0, [double]($t1 - $t0) / $wall * 100) }
+    else { $out[$id] = 0.0 }
+  }
+  $out
+}
+"""
+
 PS = {
     "hello": r"""
 $os = Get-CimInstance Win32_OperatingSystem
@@ -202,29 +275,31 @@ $id = [Security.Principal.WindowsIdentity]::GetCurrent()
   is_admin = ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 } | ConvertTo-Json -Compress
 """,
-    "metrics": r"""
+    "metrics": _SAMPLER + r"""
+$a = Get-AgSample
 $os  = Get-CimInstance Win32_OperatingSystem
-$cpu = [double]((Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average)
 $total = [double]$os.TotalVisibleMemorySize / 1MB
 $free  = [double]$os.FreePhysicalMemory / 1MB
 $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($env:SystemDrive)'"
 $dt = [double]$d.Size; $df = [double]$d.FreeSpace; $dp = 0
 if ($dt -gt 0) { $dp = [math]::Round(($dt - $df) / $dt * 100, 1) }
+Wait-AgInterval $a 500
+$b = Get-AgSample
 [ordered]@{
   computer = $env:COMPUTERNAME; os = $os.Caption
-  cpu_percent = [math]::Round($cpu, 1)
+  cpu_percent = Get-AgCpu $a $b
   memory = [ordered]@{ percent = [math]::Round(($total - $free) / $total * 100, 1); total_gb = [math]::Round($total, 1); used_gb = [math]::Round($total - $free, 1) }
   system_disk = [ordered]@{ mount = "$($env:SystemDrive)\"; percent_used = $dp; free_gb = [math]::Round($df / 1GB, 1) }
   uptime_hours = [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalHours, 1)
   processes = (Get-Process).Count
 } | ConvertTo-Json -Compress
 """,
-    "snapshot": r"""
+    "snapshot": _SAMPLER + r"""
+$a = Get-AgSample -Procs
 $os  = Get-CimInstance Win32_OperatingSystem
 $cpu = @(Get-CimInstance Win32_Processor)
 $logical  = [int](($cpu | Measure-Object NumberOfLogicalProcessors -Sum).Sum)
 $physical = [int](($cpu | Measure-Object NumberOfCores -Sum).Sum)
-$load = [math]::Round([double](($cpu | Measure-Object LoadPercentage -Average).Average), 1)
 $total = [double]$os.TotalVisibleMemorySize / 1MB
 $free  = [double]$os.FreePhysicalMemory / 1MB
 $pf = @(Get-CimInstance Win32_PageFileUsage)
@@ -232,37 +307,44 @@ $swapTotal = [double](($pf | Measure-Object AllocatedBaseSize -Sum).Sum)
 $swapUsed  = [double](($pf | Measure-Object CurrentUsage -Sum).Sum)
 $swapPct = 0
 if ($swapTotal -gt 0) { $swapPct = [math]::Round($swapUsed / $swapTotal * 100, 1) }
-$top = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process |
-  Where-Object { $_.Name -ne '_Total' -and $_.Name -ne 'Idle' } |
-  Sort-Object PercentProcessorTime -Descending | Select-Object -First 5
+Wait-AgInterval $a 1000
+$b = Get-AgSample -Procs
+$load = Get-AgCpu $a $b
+$pc = Get-AgProcCpu $a $b $logical
+$top = @($pc.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 5)
 [ordered]@{
   host = $env:COMPUTERNAME
   os = "$($os.Caption) ($($os.Version))"
   uptime_hours = [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalHours, 1)
-  cpu = [ordered]@{ percent = $load; logical_cores = $logical; physical_cores = $physical; freq_mhz = $cpu[0].CurrentClockSpeed }
+  cpu = [ordered]@{ percent = $load; logical_cores = $logical; physical_cores = $physical; busiest_core_percent = $null
+                    freq_mhz = $cpu[0].CurrentClockSpeed }
   memory = [ordered]@{ total_gb = [math]::Round($total, 2); used_gb = [math]::Round($total - $free, 2)
                        available_gb = [math]::Round($free, 2); percent = [math]::Round(($total - $free) / $total * 100, 1) }
   swap = [ordered]@{ total_gb = [math]::Round($swapTotal / 1024, 2); percent = $swapPct }
   top_cpu_processes = @($top | ForEach-Object {
-    [ordered]@{ name = ($_.Name -replace '#\d+$', ''); pid = [int]$_.IDProcess
-                cpu_percent = [math]::Round($_.PercentProcessorTime / [math]::Max($logical, 1), 1) } })
+    [ordered]@{ name = $b.names[$_.Key]; pid = [int]$_.Key; cpu_percent = [math]::Round($_.Value, 1) } })
 } | ConvertTo-Json -Depth 6 -Compress
 """,
     "top_processes": r"""
 param([string]$sort_by = 'cpu', [int]$limit = 10)
+""" + _SAMPLER + r"""
+$a = Get-AgSample -Procs
 $cs = Get-CimInstance Win32_ComputerSystem
 $logical = [math]::Max([int]$cs.NumberOfLogicalProcessors, 1)
 $total = [double]$cs.TotalPhysicalMemory
-$key = 'PercentProcessorTime'
-if ($sort_by -eq 'memory') { $key = 'WorkingSet' }
-$rows = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process |
-  Where-Object { $_.Name -ne '_Total' -and $_.Name -ne 'Idle' } |
-  Sort-Object $key -Descending | Select-Object -First $limit
+Wait-AgInterval $a 1000
+$b = Get-AgSample -Procs
+$pc = Get-AgProcCpu $a $b $logical
+$rows = @($b.procs.Keys | ForEach-Object {
+  [pscustomobject]@{ id = [int]$_; cpu = [double]$pc[$_]; ws = [double]$b.ws[$_] } })
+$sortKey = 'cpu'
+if ($sort_by -eq 'memory') { $sortKey = 'ws' }
+$rows = @($rows | Sort-Object $sortKey -Descending | Select-Object -First $limit)
 [ordered]@{ sorted_by = $sort_by; processes = @($rows | ForEach-Object {
-  [ordered]@{ name = ($_.Name -replace '#\d+$', ''); pid = [int]$_.IDProcess
-              cpu_percent = [math]::Round($_.PercentProcessorTime / $logical, 1)
-              memory_mb = [math]::Round([double]$_.WorkingSet / 1MB, 1)
-              memory_percent = [math]::Round([double]$_.WorkingSet / $total * 100, 2) } }) } | ConvertTo-Json -Depth 6 -Compress
+  [ordered]@{ name = $b.names[$_.id]; pid = $_.id
+              cpu_percent = [math]::Round($_.cpu, 1)
+              memory_mb = [math]::Round($_.ws / 1MB, 1)
+              memory_percent = [math]::Round($_.ws / $total * 100, 2) } }) } | ConvertTo-Json -Depth 6 -Compress
 """,
     "disk_usage": r"""
 $v = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3'
@@ -273,30 +355,35 @@ $v = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3'
               used_gb = [math]::Round(($t - $f) / 1GB, 2); free_gb = [math]::Round($f / 1GB, 2); percent_used = $pct } }) } |
   ConvertTo-Json -Depth 6 -Compress
 """,
-    "network_info": r"""
+    "network_info": _SAMPLER + r"""
+$a = Get-AgSample -Net
 $ip = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)
-$perf = @(Get-CimInstance Win32_PerfFormattedData_Tcpip_NetworkInterface)
-$rx = [double](($perf | Measure-Object BytesReceivedPersec -Sum).Sum)
-$tx = [double](($perf | Measure-Object BytesSentPersec -Sum).Sum)
 $ifs = @(Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object {
   $idx = $_.ifIndex
   [ordered]@{ name = $_.Name; up = ($_.Status -eq 'Up'); speed_mbps = [math]::Round([double]$_.Speed / 1e6)
               ipv4 = @($ip | Where-Object { $_.InterfaceIndex -eq $idx } | ForEach-Object { $_.IPAddress }) } })
+Wait-AgInterval $a 1000
+$b = Get-AgSample -Net
+$secs = [math]::Max(($b.at - $a.at) / 1e7, 0.001)
+$rx = [math]::Max(0.0, ($b.rx - $a.rx) / $secs)
+$tx = [math]::Max(0.0, ($b.tx - $a.tx) / $secs)
 [ordered]@{ hostname = $env:COMPUTERNAME
             throughput = [ordered]@{ rx_kbps = [math]::Round($rx * 8 / 1000, 1); tx_kbps = [math]::Round($tx * 8 / 1000, 1) }
             interfaces = $ifs } | ConvertTo-Json -Depth 6 -Compress
 """,
     "processes_named": r"""
 param([string]$names)
+""" + _SAMPLER + r"""
 $list = @($names.Split(',') | ForEach-Object { ($_.Trim() -replace '\.exe$', '') } | Where-Object { $_ })
 $procs = @(Get-Process -Name $list -ErrorAction SilentlyContinue)
 $now = Get-Date
 $logical = [math]::Max([int](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors, 1)
 $cpu = @{}
 if ($procs.Count) {
-  $ids = @($procs | ForEach-Object { $_.Id })
-  Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $ids -contains [int]$_.IDProcess } |
-    ForEach-Object { $cpu[[int]$_.IDProcess] = [double]$_.PercentProcessorTime / $logical }
+  $a = Get-AgSample -Procs -Only $procs
+  Wait-AgInterval $a 500
+  $b = Get-AgSample -Procs -Only $procs
+  $cpu = Get-AgProcCpu $a $b $logical
 }
 $win = @($procs | Where-Object { $_.MainWindowHandle -ne 0 })
 $hung = @($win | Where-Object { -not $_.Responding })
