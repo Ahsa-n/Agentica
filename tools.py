@@ -19,6 +19,7 @@ import psutil
 
 import appfind
 import apps as appmon
+import kb as kbmod
 import services
 from policy import Assessment
 
@@ -64,6 +65,13 @@ class AppRegisterArgs(Args):
     url: str | None = Field(None, max_length=300, description="Optional http(s) URL that must answer")
 
 
+class KnowledgeArgs(Args):
+    query: str = Field(..., min_length=2, max_length=300,
+                       description="What to look up in the organisation's documents: the problem or task in plain "
+                                   "words, including exact error codes and service names, e.g. 'IIS returns 503 "
+                                   "after the app pool stops'.")
+
+
 class ServiceArgs(Args):
     name: str = Field(..., min_length=1, max_length=80, pattern=r"^[\w .@()\-]+$",
                       description="Exact service name (not the display name), e.g. 'Spooler'. "
@@ -88,6 +96,7 @@ class Tool:
     toolsets: list[str]
     assess: Callable[[Args, object], Assessment] | None = None
     uses_target: bool = True      # False: the tool knows where it runs (e.g. each app has its own machine)
+    to_model: Callable[[dict], str] | None = None   # how a successful result is written for the model (default JSON)
 
     def schema(self) -> dict:
         params = _strip_titles(self.Args.model_json_schema())
@@ -109,6 +118,12 @@ def service_status(a: ServiceQueryArgs, host) -> dict:
     if exact:
         return {"match": "exact", "services": [exact]}
     return {"match": "search", "query": a.name, "services": host.svc_search(a.name.strip())}
+
+
+def search_knowledge_base(a: KnowledgeArgs, _host) -> dict:
+    if kbmod.KB is None:
+        raise services.ServiceError("The knowledge base is not running.")
+    return kbmod.KB.tool_search(a.query)
 
 
 # --------------------------------------------------------------------------- applications: open / register
@@ -274,6 +289,11 @@ _T = [
     Tool("app_register", "Start monitoring an application: finds it by name among running (or installed) programs on "
          "the target machine and adds it with a process check, plus an optional port / URL check. The operator is "
          "asked to approve first.", AppRegisterArgs, app_register, "R1", ["apps"], _assess_register),
+    Tool("search_knowledge_base", "Search the organisation's own documentation (runbooks, SOPs, policies) for the "
+         "procedure that applies. Returns numbered excerpts to cite as [1], [2]; or says the knowledge base does "
+         "not cover it. Use it for 'how do we...', 'what is our procedure / policy for...' and to find the documented "
+         "fix for a fault.", KnowledgeArgs, search_knowledge_base, "R0", ["knowledge", "troubleshoot"],
+         uses_target=False, to_model=kbmod.render_for_model),
     Tool("service_start", "Start a stopped service and verify it is running. Goes through the policy engine; "
          "the operator may be asked to approve it.", ServiceArgs, lambda a, h: h.svc_control(a.name, "start"),
          "R1", ["services"], _assess_service("start")),
@@ -300,6 +320,10 @@ TOOLSETS: dict[str, dict] = {
                 "default": {"name": "network_info", "args": {}}},
     "apps": {"name": "Applications", "desc": "application status, open installed apps, start monitoring an app",
              "default": {"name": "app_status", "args": {}}},
+    # The knowledge base is searched deterministically before the model runs (agent.py, prefetch); the router
+    # therefore has no class for it. The model can still load it with load_tools to search with its own words.
+    "knowledge": {"name": "Knowledge", "desc": "search the organisation's runbooks, SOPs and policies",
+                  "default": {"name": "search_knowledge_base", "args": {"query": "$request"}}, "router": False},
     "troubleshoot": {"name": "Troubleshoot", "desc": "read-only, evidence-first diagnosis across every domain",
                      "default": {"name": "system_snapshot", "args": {}}, "card_only": True},
 }

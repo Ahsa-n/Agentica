@@ -6,9 +6,7 @@
   <title>Agentica Console</title>
   <meta name="description" content="Agentica — governed IT operations agent console" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23110f0a'/%3E%3Cpath d='M9 25 16 7l7 18M11.6 19h8.8' fill='none' stroke='%23ffb224' stroke-width='2.6' stroke-linejoin='round'/%3E%3C/svg%3E" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@800;900&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="fonts/fonts.css" />
   <link rel="stylesheet" href="styles.css" />
   <script>
     try {
@@ -44,6 +42,13 @@
         </button>
       </div>
       <ul class="machines" id="machineList"></ul>
+
+      <div class="side-label">Knowledge</div>
+      <button class="kb-entry" id="btnKb" type="button" title="Documents the agent searches: runbooks, SOPs, policies">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5zM4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5"/></svg>
+        <span class="m-body"><span class="m-name">Knowledge base</span><span class="m-sub" id="kbSideSub">—</span></span>
+        <span class="led" id="kbSideLed"></span>
+      </button>
 
       <div class="side-label">Recent</div>
       <ul class="sessions" id="sessionList"></ul>
@@ -277,6 +282,64 @@
         <button type="submit" class="btn primary" id="cdSave">Save &amp; test</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog class="dialog wide" id="kbDialog" aria-labelledby="kbTitle">
+    <div class="kb-head">
+      <div>
+        <h2 id="kbTitle">Knowledge base</h2>
+        <p class="dlg-sub" id="kbStats">—</p>
+      </div>
+      <button type="button" class="icon-btn" id="kbClose" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <div class="kb-tabs" role="tablist">
+      <button type="button" role="tab" class="kb-tab" data-tab="docs" aria-selected="true">Documents</button>
+      <button type="button" role="tab" class="kb-tab" data-tab="search" aria-selected="false">Search test</button>
+      <button type="button" role="tab" class="kb-tab" data-tab="settings" aria-selected="false">How it works</button>
+    </div>
+
+    <section class="kb-pane" data-pane="docs">
+      <div class="kb-progress" id="kbProgress" hidden><span class="scan"></span><span id="kbProgressText"></span></div>
+      <div class="kb-drop" id="kbDrop">
+        <div>
+          <b>Drop files here</b> or <button type="button" class="linkish" id="kbPick">choose files</button>
+          <small>PDF, Word (.docx), HTML, Markdown, text · indexed in the background · changes are picked up automatically</small>
+        </div>
+        <input type="file" id="kbFile" multiple accept=".pdf,.docx,.html,.htm,.md,.markdown,.txt,.text" hidden />
+      </div>
+      <div class="kb-folders">
+        <div class="kb-sub-head"><span>Watched folders</span><small>files added, edited or deleted there are re-indexed on their own</small></div>
+        <ul id="kbFolders"></ul>
+        <form class="kb-add-folder" id="kbFolderForm" autocomplete="off">
+          <input id="kbFolderPath" placeholder="C:\IT\Runbooks  or  /srv/docs" spellcheck="false" />
+          <button type="submit" class="btn ghost">Add folder</button>
+        </form>
+        <div class="dlg-msg" id="kbMsg" role="status"></div>
+      </div>
+      <div class="kb-sub-head"><span>Documents</span>
+        <span class="fh-right">
+          <button type="button" class="btn ghost sm" id="kbSamples" hidden>Add sample runbooks</button>
+          <button type="button" class="btn ghost sm" id="kbAllOn" hidden>Turn all on</button>
+          <button type="button" class="btn ghost sm" id="kbReindexAll">Re-index all</button>
+        </span>
+      </div>
+      <div class="kb-docs-wrap"><table class="kb-docs"><thead><tr><th title="Turned-off documents stay indexed but are not searched">Use</th><th>Document</th><th>Sections</th><th>Status</th><th>Indexed</th><th></th></tr></thead><tbody id="kbDocs"></tbody></table></div>
+      <div class="kb-doc-view" id="kbDocView" hidden></div>
+    </section>
+
+    <section class="kb-pane" data-pane="search" hidden>
+      <form class="kb-search" id="kbSearchForm" autocomplete="off">
+        <input id="kbQuery" placeholder="Ask it like an operator would, e.g. users get 503 on the intranet" />
+        <select id="kbMode" aria-label="Retrieval mode"><option value="hybrid">Hybrid</option><option value="dense">Dense only</option><option value="bm25">BM25 only</option></select>
+        <label class="pick-bg"><input type="checkbox" id="kbRerank" checked /> rerank</label>
+        <button type="submit" class="btn primary">Search</button>
+      </form>
+      <div id="kbSearchOut" class="kb-search-out"><p class="dlg-sub">Shows exactly what the agent would receive, plus every candidate with its scores.</p></div>
+    </section>
+
+    <section class="kb-pane" data-pane="settings" hidden>
+      <div class="kb-how" id="kbHow"></div>
+    </section>
   </dialog>
 
   <script src="app.js" type="module"></script>

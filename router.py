@@ -191,7 +191,7 @@ class Decision:
 class Router:
     def __init__(self, toolsets: dict, ollama_url: str, cache_path: Path,
                  dynamic: Callable[[], dict[str, list[str]]] | None = None, model: str = MODEL) -> None:
-        self.classes = [i for i, s in toolsets.items() if not s.get("card_only")] + [NONE]
+        self.classes = [i for i, s in toolsets.items() if not s.get("card_only") and s.get("router", True)] + [NONE]
         self.ollama = ollama_url.rstrip("/")
         self.cache_path = cache_path
         self.dynamic = dynamic or (lambda: {})

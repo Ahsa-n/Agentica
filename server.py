@@ -23,10 +23,11 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import apps as appmon
+import kb as kbmod
 import services
 from agent import Agent, Busy
 from fleet import FleetMonitor
@@ -40,10 +41,11 @@ from telemetry import HOSTNAME, os_label, sampler, telemetry_payload
 from tools import TOOLS, TOOLSETS
 
 ROOT = Path(__file__).parent
+DATA = Path(os.environ.get("AGENTICA_DATA") or ROOT / "data")   # override for tests or a second instance
 OLLAMA = os.environ.get("OLLAMA_HOST_URL", "http://127.0.0.1:11434").rstrip("/")
 STATIC_DIR = ROOT / "static"
 
-store = Store()
+store = Store(DATA / "agentica.db")
 prober = Prober(store)
 registry = HostRegistry(store, port_state=lambda mid: prober.status.get(mid))
 policy = PolicyEngine(ROOT / "policy.yaml", TOOLS, HOSTNAME, registry.resolve)
@@ -51,6 +53,28 @@ fleet = FleetMonitor(store, registry)
 app_checker = appmon.AppChecker(store, registry, HOSTNAME)
 appmon.configure(app_checker)
 actions = Actions(store, policy)
+
+# ---- knowledge base: equivalent names of this PC's services, so "Windows Update" also finds "wuauserv"
+_svc_aliases: list[tuple[str, ...]] = []
+
+
+def _refresh_service_aliases() -> None:
+    global _svc_aliases
+    try:
+        groups = []
+        for sv in services.list_services("all", 3000)["services"]:
+            name, disp = (sv.get("name") or "").lower(), (sv.get("display_name") or "").lower().strip()
+            if len(name) >= 4 and name not in kbmod.STOP and len(disp.split()) >= 2 and name != disp:
+                groups.append((disp, name))
+        _svc_aliases = groups
+    except Exception:  # noqa: BLE001
+        pass
+
+
+knowledge = kbmod.KnowledgeBase(DATA / "knowledge.db", ollama_url=OLLAMA,
+                                builtin_folder=DATA / "knowledge", alias_provider=lambda: _svc_aliases)
+kbmod.configure(knowledge)
+SAMPLES = ROOT / "tests" / "fixtures" / "kb" / "src"
 
 
 
@@ -60,9 +84,9 @@ def _app_phrases() -> dict[str, list[str]]:
     return {"apps": [p.format(n) for n in names for p in ("is {} running", "is {} up", "check {}")]}
 
 
-router = Router(TOOLSETS, OLLAMA, ROOT / "data" / "router_index.json", dynamic=_app_phrases)
+router = Router(TOOLSETS, OLLAMA, DATA / "router_index.json", dynamic=_app_phrases)
 agent = Agent(store=store, actions=actions, tools=TOOLS, toolsets=TOOLSETS, ollama_url=OLLAMA,
-              local_name=HOSTNAME, os_label=os_label, checkpoint_path=ROOT / "data" / "checkpoints.db",
+              local_name=HOSTNAME, os_label=os_label, checkpoint_path=DATA / "checkpoints.db",
               router=router, routing=os.environ.get("AGENTICA_ROUTING", "embed"))
 
 
@@ -72,6 +96,8 @@ async def lifespan(_: FastAPI):
     prober.start()
     fleet.start()
     app_checker.start()
+    await asyncio.to_thread(knowledge.start)
+    threading.Thread(target=_refresh_service_aliases, daemon=True).start()
     await agent.start()
     app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=5.0))
     yield
@@ -79,6 +105,7 @@ async def lifespan(_: FastAPI):
     await prober.stop()
     await fleet.stop()
     await app_checker.stop()
+    knowledge.stop()
     await agent.stop()
     await app.state.http.aclose()
 
@@ -92,9 +119,10 @@ app = FastAPI(title="Agentica", lifespan=lifespan)
 async def health():
     try:
         r = await app.state.http.get(f"{OLLAMA}/api/version", timeout=3)
-        return {"ollama": True, "version": r.json().get("version"), "router": router.status()}
+        return {"ollama": True, "version": r.json().get("version"), "router": router.status(),
+                "kb": knowledge.summary()}
     except Exception as e:  # noqa: BLE001
-        return {"ollama": False, "error": str(e), "router": router.status()}
+        return {"ollama": False, "error": str(e), "router": router.status(), "kb": knowledge.summary()}
 
 
 @app.get("/api/models")
@@ -148,6 +176,7 @@ def _payload() -> dict:
     data = telemetry_payload()
     data["fleet"] = fleet.view()
     data["apps"] = app_checker.view()
+    data["kb"] = knowledge.summary()
     return data
 
 
@@ -441,6 +470,155 @@ def delete_app(aid: str):
         raise HTTPException(404, "No such application")
     app_checker.status.pop(aid, None)
     return {"deleted": aid}
+
+
+# ============================================================ knowledge base (RAG)
+
+def _local_only(request: Request) -> None:
+    """Folder paths on this PC can only be managed from this PC: the web console may be open on the LAN
+    without authentication, and a remote browser must not be able to index arbitrary folders of this machine."""
+    host = (request.client.host if request.client else "") or ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "Folders can only be added or removed on the PC that runs Agentica. "
+                                 "Upload files instead.")
+
+
+@app.get("/api/kb")
+def kb_status():
+    return {**knowledge.status(), "documents": knowledge.documents(), "samples": SAMPLES.is_dir()}
+
+
+@app.get("/api/kb/documents/{doc_id}")
+def kb_document(doc_id: int):
+    d = knowledge.document(doc_id)
+    if not d:
+        raise HTTPException(404, "No such document")
+    return d
+
+
+@app.get("/api/kb/documents/{doc_id}/file")
+def kb_document_file(doc_id: int):
+    """The original file (for "open source document")."""
+    d = knowledge.document(doc_id)
+    if not d or not Path(d["path"]).is_file():
+        raise HTTPException(404, "File not found")
+    return FileResponse(d["path"], filename=Path(d["path"]).name)
+
+
+@app.delete("/api/kb/documents/{doc_id}")
+def kb_remove(doc_id: int):
+    try:
+        return knowledge.exclude(doc_id)
+    except KeyError as e:
+        raise HTTPException(404, "No such document") from e
+
+
+@app.post("/api/kb/documents/{doc_id}/enabled")
+async def kb_set_enabled(doc_id: int, request: Request):
+    """Body: {"enabled": bool} or {"only": true} (this document on, all others off). The index is kept."""
+    body = await request.json()
+    try:
+        knowledge.set_enabled(doc_id, bool(body.get("enabled", True)), only=bool(body.get("only")))
+    except KeyError as e:
+        raise HTTPException(404, "No such document") from e
+    return knowledge.summary()
+
+
+@app.post("/api/kb/enable-all")
+def kb_enable_all():
+    knowledge.set_enabled(None, True)
+    return knowledge.summary()
+
+
+@app.post("/api/kb/documents/{doc_id}/include")
+def kb_include(doc_id: int):
+    try:
+        knowledge.include(doc_id)
+    except KeyError as e:
+        raise HTTPException(404, "No such document") from e
+    return {"ok": True}
+
+
+@app.post("/api/kb/reindex")
+async def kb_reindex(request: Request):
+    """Body: {"id": <document id>} or {} for everything."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    doc_id = (body or {}).get("id")
+    n = knowledge.reindex(int(doc_id) if doc_id is not None else None)
+    return {"queued": n}
+
+
+@app.post("/api/kb/rescan")
+async def kb_rescan():
+    return {"queued": await asyncio.to_thread(knowledge.rescan)}
+
+
+@app.post("/api/kb/folders")
+async def kb_add_folder(request: Request):
+    _local_only(request)
+    body = await request.json()
+    try:
+        return await asyncio.to_thread(knowledge.add_folder, str(body.get("path") or "").strip().strip('"'))
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+
+
+@app.delete("/api/kb/folders")
+async def kb_remove_folder(request: Request, path: str):
+    _local_only(request)
+    try:
+        return {"removed_documents": await asyncio.to_thread(knowledge.remove_folder, path)}
+    except KeyError as e:
+        raise HTTPException(404, "No such folder") from e
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+
+
+@app.post("/api/kb/upload")
+async def kb_upload(request: Request, name: str):
+    """Raw file body (no multipart dependency). Saved into the built-in folder and indexed in the background."""
+    data = await request.body()
+    if not data:
+        raise HTTPException(422, "Empty file")
+    try:
+        dest = await asyncio.to_thread(knowledge.save_upload, name, data)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    return {"saved": dest.name}
+
+
+@app.post("/api/kb/samples")
+async def kb_samples():
+    """Copies the sample IT runbooks (the benchmark corpus) into the built-in folder, for a first try."""
+    if not SAMPLES.is_dir():
+        raise HTTPException(404, "Sample documents are not available in this installation")
+    dest = knowledge.builtin / "samples"
+    dest.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for f in SAMPLES.iterdir():
+        if f.suffix.lower() in kbmod.SUPPORTED:
+            (dest / f.name).write_bytes(f.read_bytes())
+            n += 1
+    await asyncio.to_thread(knowledge.rescan)
+    return {"copied": n}
+
+
+@app.post("/api/kb/search")
+async def kb_search(request: Request):
+    """Body: {"query", "mode"?: hybrid | dense | bm25, "rerank"?: bool}. The search tester in the Knowledge panel;
+    returns every ranked candidate with its scores, not only what the agent would see."""
+    body = await request.json()
+    q = str(body.get("query") or "").strip()
+    if not q:
+        raise HTTPException(422, "Empty query")
+    mode = body.get("mode") if body.get("mode") in ("hybrid", "dense", "bm25") else "hybrid"
+    try:
+        return await asyncio.to_thread(knowledge.search, q, mode=mode, rerank=bool(body.get("rerank", True)))
+    except RuntimeError as e:
+        raise HTTPException(502, str(e)) from e
 
 
 # ============================================================ machine registry

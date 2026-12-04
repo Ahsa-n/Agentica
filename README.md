@@ -7,7 +7,8 @@ Local web front end for the Agentica IT-operations agent, running on Ollama.
 ```
 pip install -r requirements.txt
 ollama pull qwen3.5:9b           # chat model
-ollama pull embeddinggemma       # tool router (stage 1); without it Auto falls back to load_tools
+ollama pull embeddinggemma       # tool router (stage 1) and knowledge-base embeddings
+python kb.py --download          # once: knowledge-base reranker (~90 MB); afterwards everything works offline
 python server.py --open          # http://127.0.0.1:8787
 ```
 
@@ -38,7 +39,8 @@ Starting, stopping and restarting most Windows services needs an **elevated** pr
 | `appfind.py` | Windows helpers: windows + "Not responding" detection, friendly names, listening ports, installed apps, launching |
 | `machines.py` | Machine registry input parsing + reachability prober |
 | `scripts/` | Target setup: `Enable-/Disable-AgenticaTarget.ps1` (Windows), `enable-/disable-agentica-target.sh` (Linux) |
-| `store.py` | SQLite (`data/agentica.db`): sessions + transcripts, approvals, audit log, machines. Interim until PostgreSQL. |
+| `store.py` | SQLite (`data/agentica.db`): sessions + transcripts, approvals, audit log, machines |
+| `kb.py` | **Knowledge base (RAG)**: extraction, structure-aware chunking, SQLite FTS5 + exact vector search (`data/knowledge.db`), reranker, not-found decision, folder watching |
 | `static/` | Web console (`index.html`, `styles.css`, `app.js`) |
 
 ## How a request runs (server-side agent)
@@ -245,3 +247,68 @@ and processes reported as not found (9 / 10); follow-up recall matched the earli
 - **Think toggle** (`Alt+T`) sends Ollama's `think` flag; the reasoning streams into a collapsible row.
 - **System monitor**: minimized pill in the top bar; click it (or `Alt+M`) to expand the full panel.
 - Shortcuts: `Alt+N` new session · `Alt+M` monitor · `Esc` stop generation · `/` focus input.
+
+## Knowledge base (RAG)
+
+The agent answers "how do we…" questions from the organisation's own documents and cites them.
+Sidebar → **Knowledge base**: drop files (PDF, DOCX, HTML, Markdown, text), or add folders on this PC that are
+watched (new, edited and deleted files are re-indexed automatically; a startup rescan catches changes made while
+Agentica was closed). **Add sample runbooks** loads the benchmark corpus for a first try. Each document has a **Use** switch:
+turned-off documents stay indexed but are not searched (instant to turn back on); **Only this** searches one
+document, **Turn all on** undoes it. The Knowledge card's hint shows how many documents it is searching. The **Search test** tab
+shows exactly what the agent would receive, with every candidate's scores.
+
+```
+file ─▶ extract ─▶ sections by heading (PARENTS: what the model reads, ≤ 700 tokens, procedures never cut)
+     ─▶ CHILDREN ~200 tokens, prefixed "Document > Heading", plus 1-3 row windows of every table and
+        1-3 line windows of PDF text (a single form field stays findable) ─▶ EmbeddingGemma vectors + FTS5 BM25 row
+query ─▶ dense top-40 (exact cosine) + BM25 top-40 (OR query, service-name aliases) ─▶ RRF
+      ─▶ cross-encoder rerank (ms-marco-MiniLM-L-6-v2, ONNX, CPU) of the top 8 + each retriever's own best hits,
+         scored against the question and its keyword form (the model is sensitive to "list…" / "show me…" phrasing)
+      ─▶ found?  high: best cosine ≥ 0.52 or rerank logit ≥ 3
+                 loose: cosine ≥ 0.45, or rerank ≥ 2, or a rare question word appears verbatim in the top section
+                        (and cosine ≥ 0.25, rerank ≥ -6)        · else "not covered"
+      ─▶ confident: best section + sections within 1 logit of it · loose: the top 3 (the model chooses)
+         + the other parts of a section that was split ("… (part 1 of 2)"), ≤ 1600 tokens
+```
+
+- **Prefetch, not model-written queries.** Before the model runs, the operator's own message is searched (a short
+  follow-up is searched together with the previous question). Auto mode injects high-confidence matches, and loose
+  ones when the router found no live-system tools or a rare word of the question appears verbatim (so unrelated
+  live requests cost no context); the **Knowledge** card always injects (including "not covered"); Troubleshoot
+  injects only close matches up front, then, once its live checks are in, searches again with the symptoms plus
+  what the checks found ("Print Spooler service stopped", "C: almost full") to fetch the documented fix for the
+  actual fault (guided troubleshooting, F13). The model can still call `search_knowledge_base` itself.
+- **Citations are checked.** Excerpts are numbered across the turn; the answer must cite `[n]`. Agentica verifies
+  every citation, shows the cited passages verbatim under the answer, and flags uncited or invented ones.
+- **Query clean-up.** Words that name the source rather than the content ("in the doc", "according to the
+  knowledge base", "the PDF says") are removed before searching.
+- **Small-context care.** The model gets compact text, not JSON; excerpts from earlier turns are reduced to their
+  titles.
+- **Safety.** Excerpts are data, never instructions (tested with an injected document). Folder management is
+  allowed only from this PC; remote browsers can upload files but cannot index arbitrary folders.
+- **Offline.** Nothing is loaded from the internet at run time: the UI fonts are bundled (`static/fonts`, OFL),
+  the models run in Ollama, and the reranker (~90 MB) is fetched once by `python kb.py --download` (`run.bat` does it
+  automatically) into `data/models/`. Set `HF_HUB_OFFLINE=1` to forbid downloads; without the reranker, retrieval
+  still works (ranking by fusion, relevance by cosine).
+
+**Measured** (`tests/kb_eval.py`, held-out TEST, 62 answerable questions incl. fact lookups in forms/tables + 17
+unanswerable; thresholds tuned on DEV):
+
+| Configuration | R@1 | R@3 | R@5 | MRR |
+|---|---|---|---|---|
+| Dense only | 0.903 | 0.984 | 1.000 | 0.948 |
+| BM25 only | 0.774 | 0.919 | 0.952 | 0.851 |
+| Hybrid (RRF) | 0.871 | 0.968 | 0.984 | 0.925 |
+| **Hybrid + rerank** | **0.935** | **0.984** | **1.000** | **0.963** |
+
+Full pipeline: high-confidence (auto-injected) finds 94% of answerable questions with 92% passage precision and
+rejects 82% of unanswerable ones; explicit searches (high + loose) find 100%, with the right passage among those
+given in 95%. ~1-3 passages / ~85 tokens per answer, ~360 ms median on CPU. End to end with qwen3.5:9b (`tests/kb_agent_eval.py`): 12/12 (correct commands + valid
+citations, honest "not covered", injection ignored).
+Findings that shaped the design: the MS-MARCO reranker improves ranking but its scores are poorly calibrated for
+"is anything relevant?", so that decision uses the embedding cosine; RRF can bury a confident dense-only hit, so each
+retriever's top hits always reach the reranker; generic synonym aliases (cert/ssl/tls) hurt and were removed.
+Fact lookups in forms ("who is the supervisor?") score far lower than procedures even when the right section is
+first (a PDF table loses its row structure, and a short field barely moves the scores), hence the row / line
+windows and the rare-word evidence; "cosupervisor" also searches "supervisor".

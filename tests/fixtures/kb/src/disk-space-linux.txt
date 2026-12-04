@@ -1,0 +1,39 @@
+LINUX DISK FULL PROCEDURE
+=========================
+
+Applies to all Ubuntu and RHEL servers. Alert levels: warning at 85% used, critical at 95% used.
+
+FINDING WHAT IS USING THE SPACE
+
+Run df -h to see which filesystem is full, then drill down on that filesystem only:
+
+    sudo du -xh --max-depth=1 /var | sort -h
+
+The -x flag keeps du on one filesystem so network mounts are not scanned.
+
+If df reports the disk as full but the du totals do not add up, a deleted file is still held open by a running process. List such files with:
+
+    sudo lsof +L1
+
+Restarting the process that holds the file releases the space.
+
+CLEARING LOGS SAFELY
+
+1. Shrink the systemd journal: sudo journalctl --vacuum-size=500M
+2. Force a log rotation: sudo logrotate -f /etc/logrotate.conf
+3. Never delete a log file that a service is still writing to. Truncate it instead: sudo truncate -s 0 /var/log/app/big.log
+4. Remove old compressed logs: sudo find /var/log -name "*.gz" -mtime +14 -delete
+
+PACKAGE AND CONTAINER CACHES
+
+- Ubuntu: sudo apt-get clean, then sudo apt-get autoremove --purge. This also removes old kernels; always keep the running kernel and one previous kernel.
+- RHEL: sudo dnf clean all
+- Docker hosts: docker system df shows how much space images, containers and volumes use. docker system prune removes stopped containers and dangling images. Pruning volumes (--volumes) deletes application data and needs approval from the application owner.
+
+INODES EXHAUSTED
+
+If writes fail with "No space left on device" while df -h still shows free space, check the inodes with df -i. The usual cause is millions of small files in a cache or session directory such as /var/lib/php/sessions. After confirming with the application owner, delete old files with find <dir> -type f -mmin +1440 -delete.
+
+ESCALATION
+
+If usage stays above 85% after cleanup, request more space from the storage team. LVM logical volumes can be grown online together with their filesystem: sudo lvextend -r -L +20G /dev/vg0/var
