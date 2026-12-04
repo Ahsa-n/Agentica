@@ -19,7 +19,8 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Marker = 'Used by Agentica to manage this machine over WinRM'
+$Marker = 'Agentica: manages this PC over WinRM'
+$OldMarker = 'Used by Agentica to manage this machine over WinRM'   # earlier text (too long for Windows; never set)
 
 $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -39,7 +40,7 @@ if (-not $KeepUser) {
     $user = Get-LocalUser -Name $UserName -ErrorAction SilentlyContinue
     if (-not $user) {
         Write-Host "  No local account named '$UserName'; nothing to delete."
-    } elseif ($user.Description -ne $Marker) {
+    } elseif ($user.Description -ne $Marker -and $user.Description -ne $OldMarker) {
         Write-Host "  '$UserName' was not created by Enable-AgenticaTarget.ps1, so it was left untouched." -ForegroundColor Yellow
     } else {
         Remove-LocalUser -Name $UserName

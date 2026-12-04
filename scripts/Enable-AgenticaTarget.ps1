@@ -34,7 +34,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # Accounts created by this script carry this description; the scripts never touch accounts without it.
-$Marker = 'Used by Agentica to manage this machine over WinRM'
+# Windows limits a local account's description to 48 characters.
+$Marker = 'Agentica: manages this PC over WinRM'
 
 function Step($text) { Write-Host "  > $text" -ForegroundColor Cyan }
 function Fail($text) { Write-Host "`n  $text`n" -ForegroundColor Red; exit 1 }
