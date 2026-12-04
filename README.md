@@ -8,6 +8,7 @@ Local web front end for the Agentica IT-operations agent, running on Ollama.
 pip install -r requirements.txt
 ollama pull qwen3.5:9b           # chat model
 ollama pull embeddinggemma       # tool router (stage 1) and knowledge-base embeddings
+python kb.py --download          # once: knowledge-base reranker (~90 MB); afterwards everything works offline
 python server.py --open          # http://127.0.0.1:8787
 ```
 
@@ -275,7 +276,9 @@ query ─▶ dense top-40 (exact cosine) + BM25 top-40 (OR query, service-name a
   follow-up is searched together with the previous question). Auto mode injects high-confidence matches, and loose
   ones when the router found no live-system tools or a rare word of the question appears verbatim (so unrelated
   live requests cost no context); the **Knowledge** card always injects (including "not covered"); Troubleshoot
-  injects what it finds next to its live evidence. The model can still call `search_knowledge_base` itself.
+  injects only close matches up front, then, once its live checks are in, searches again with the symptoms plus
+  what the checks found ("Print Spooler service stopped", "C: almost full") to fetch the documented fix for the
+  actual fault (guided troubleshooting, F13). The model can still call `search_knowledge_base` itself.
 - **Citations are checked.** Excerpts are numbered across the turn; the answer must cite `[n]`. Agentica verifies
   every citation, shows the cited passages verbatim under the answer, and flags uncited or invented ones.
 - **Query clean-up.** Words that name the source rather than the content ("in the doc", "according to the
@@ -284,8 +287,10 @@ query ─▶ dense top-40 (exact cosine) + BM25 top-40 (OR query, service-name a
   titles.
 - **Safety.** Excerpts are data, never instructions (tested with an injected document). Folder management is
   allowed only from this PC; remote browsers can upload files but cannot index arbitrary folders.
-- **Offline.** The reranker (~90 MB) downloads once to `data/models/` on first start; set `HF_HUB_OFFLINE=1` to
-  forbid downloads (retrieval then runs without the reranker). Everything else is local.
+- **Offline.** Nothing is loaded from the internet at run time: the UI fonts are bundled (`static/fonts`, OFL),
+  the models run in Ollama, and the reranker (~90 MB) is fetched once by `python kb.py --download` (`run.bat` does it
+  automatically) into `data/models/`. Set `HF_HUB_OFFLINE=1` to forbid downloads; without the reranker, retrieval
+  still works (ranking by fusion, relevance by cosine).
 
 **Measured** (`tests/kb_eval.py`, held-out TEST, 62 answerable questions incl. fact lookups in forms/tables + 17
 unanswerable; thresholds tuned on DEV):

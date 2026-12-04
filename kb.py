@@ -1896,12 +1896,16 @@ if __name__ == "__main__":
     ap.add_argument("--db", default=str(DATA / "knowledge.db"))
     ap.add_argument("--add", help="add a folder and index it")
     ap.add_argument("--download", action="store_true", help="download the reranker model and exit")
+    ap.add_argument("--download-if-missing", action="store_true", help="same, but silent when it is already there")
     ap.add_argument("query", nargs="*")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    if a.download:
+    if a.download or a.download_if_missing:
         rr = Reranker()
-        print("ready" if rr.load() else rr.error)
+        if a.download_if_missing and rr.downloaded():
+            raise SystemExit
+        print(f"Downloading the knowledge-base reranker ({rr.name}, ~90 MB, one time)...")
+        print("ready" if rr.load() else f"not available ({rr.error}); search still works without it")
         raise SystemExit
     kb = KnowledgeBase(Path(a.db), watch=False)
     if a.add:

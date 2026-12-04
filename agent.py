@@ -138,6 +138,48 @@ def repair_history(api: list) -> None:
             return
 
 
+def evidence_terms(tool: str, result: dict) -> list[str]:
+    """What a live check found that is worth looking up in the runbooks (guided troubleshooting, F13):
+    stopped services, apps that are down, a full disk, high CPU / memory and the process behind it."""
+    if not isinstance(result, dict):
+        return []
+    out: list[str] = []
+    try:
+        if tool in ("list_services", "service_status"):
+            for sv in (result.get("services") or [])[:3]:
+                if sv.get("status") not in ("running", None) or tool == "list_services":
+                    if tool == "list_services" and result.get("filter") not in ("auto_stopped", "stopped"):
+                        continue
+                    name = sv.get("display_name") or sv.get("name")
+                    short = sv.get("name") or ""
+                    label = name if not short or short.lower() in str(name).lower() else f"{name} ({short})"
+                    out.append(f"{label} service {sv.get('status', 'stopped')}")
+        elif tool == "app_status":
+            for a in (result.get("apps") or [])[:4]:
+                if a.get("status") in ("down", "degraded"):
+                    out.append(f"{a.get('app')} {a.get('status')}: {str(a.get('summary') or '')[:80]}")
+        elif tool == "disk_usage":
+            for v in result.get("volumes") or []:
+                if (v.get("percent_used") or 0) >= 85:
+                    out.append(f"how to clean up disk space when {v.get('mount')} is almost full "
+                               f"({v.get('percent_used')}% used)")
+        elif tool == "system_snapshot":
+            cpu = (result.get("cpu") or {}).get("percent") or 0
+            mem = (result.get("memory") or {}).get("percent") or 0
+            if cpu >= 85:
+                top = (result.get("top_cpu_processes") or [{}])[0].get("name")
+                out.append(f"high CPU {round(cpu)}%" + (f" caused by {top}" if top else ""))
+            if mem >= 90:
+                out.append(f"high memory usage {round(mem)}%")
+        elif tool == "top_processes":
+            procs = result.get("processes") or []
+            if procs and (procs[0].get("cpu_percent") or 0) >= 50:
+                out.append(f"process {procs[0].get('name')} using {procs[0].get('cpu_percent')}% CPU")
+    except (AttributeError, TypeError):
+        return []
+    return out
+
+
 def compact_history(api: list) -> list:
     """Knowledge-base excerpts from earlier turns are replaced by their titles: with an 8k context, old
     passages would crowd out the current turn. A follow-up re-searches (the prefetch adds the previous question)."""
@@ -336,7 +378,9 @@ class Agent:
                   "can answer the request, say so and suggest another card.")
             if card["id"] == "troubleshoot":
                 p += ("\n- Troubleshooting: gather evidence with several tools before concluding. Present the evidence, "
-                      "the likely cause and recommended next steps; the operator makes the final call.")
+                      "the likely cause and recommended next steps; the operator makes the final call. When a "
+                      "knowledge-base excerpt covers what you found, give its documented steps (cited) as the "
+                      "recommended fix.")
         apps_ready = (card and card["id"] == "apps") or (not card and "apps" in (loaded or []))
         if apps_ready:
             p += ("\n- To open a program (\"open VS Code\") call app_open; to start watching one (\"monitor SQL Server\") "
@@ -516,8 +560,11 @@ class Agent:
             and not cur["segments"][route_i].get("error")
         # A loose match that contains a rare word of the question verbatim ("supervisor") is injected even if the
         # router guessed live tools: the router's guess is weak evidence, a literal rare-word match is strong.
-        inject = card == "knowledge" or (card == "troubleshoot" and found) or \
-            (auto and found and (level == "high" or no_tools or bool(result.get("anchor"))))
+        # Troubleshoot: only close or anchored matches up front ("feels slow" loosely matches slow Wi-Fi / VPN
+        # pages); the evidence search after the live checks looks up the actual fault.
+        anchored = bool(result.get("anchor"))
+        inject = card == "knowledge" or (card == "troubleshoot" and found and level == "high") or \
+            (auto and found and (level == "high" or no_tools or anchored))
         info = {"found": found, "level": level, "ms": res.get("elapsed_ms"), "injected": inject,
                 "top": (result.get("results") or result.get("closest") or [{}])[0].get("heading") if
                 (result.get("results") or result.get("closest")) else None, "error": res.get("error")}
@@ -788,7 +835,40 @@ class Agent:
             return {"api": api, "cur": cur, "ctx": ctx}
 
         self._settle_tool(sid, api, cur, ctx, i, call, res)
+        if ctx["card"] == "troubleshoot" and call["name"] != KB_TOOL:
+            ctx["evidence_terms"] = list(dict.fromkeys(
+                (ctx.get("evidence_terms") or []) + evidence_terms(call["name"], res.get("result"))))[:6]
+            if not ctx["queue"] and ctx["evidence_terms"] and not ctx.get("evidence_kb"):
+                await self._evidence_search(sid, api, cur, ctx)
         return {"api": api, "cur": cur, "ctx": ctx}
+
+    async def _evidence_search(self, sid: str, api: list, cur: dict, ctx: dict) -> None:
+        """Guided troubleshooting (F13): once the first live checks are in, search the runbooks again with the
+        symptoms plus what the checks found ("Print Spooler (Spooler) service stopped", "low disk space on C:"),
+        so the documented procedure for the actual fault is retrieved, not just one for the operator's words.
+        Runs once per turn; injected only if it finds a section the operator has not been shown yet."""
+        ctx["evidence_kb"] = True
+        if kbmod.KB is None or not kbmod.KB.summary()["searchable"]:
+            return
+        users = [m["content"] for m in api if m["role"] == "user" and not str(m["content"]).startswith("[policy]")]
+        symptoms = Router.normalise(users[-1], self.machine_names(self.store.machines())) if users else ""
+        q = (f"{'; '.join(ctx['evidence_terms'])}. {symptoms}")[:300]
+        self.set_status(sid, "Looking up the documented fix for what was found…")
+        res, _ = await self.actions.request(KB_TOOL, {"query": q}, ["troubleshoot"], LOCAL, sid)
+        result = res.get("result") if isinstance(res.get("result"), dict) else {}
+        shown = {x["section_id"] for x in cur.get("sources") or []}
+        if not result.get("found") or (result.get("level") != "high" and not result.get("anchor")) or \
+                all(r.get("section_id") in shown for r in result.get("results") or []):
+            return
+        call = {"name": KB_TOOL, "args": {"query": q}, "auto": True}
+        api.append({"role": "assistant", "content": "",
+                    "tool_calls": [{"function": {"name": KB_TOOL, "arguments": {"query": q}}}]})
+        seg = {"kind": "tool", "name": KB_TOOL, "args": {"query": q}, "auto": True, "prefetch": True,
+               "evidence": True, "status": "running", "res": None}
+        cur["segments"].append(seg)
+        i = len(cur["segments"]) - 1
+        self.emit(sid, "seg_add", i=i, seg=seg)
+        self._settle_tool(sid, api, cur, ctx, i, call, res, pop=False, evidence=False)
 
     # ---- approval node: pauses the graph ---------------------------------------
 
