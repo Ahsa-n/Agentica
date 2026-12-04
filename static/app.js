@@ -32,6 +32,7 @@ const ICON = {
   network: '<path d="M2.5 9a14 14 0 0 1 19 0M5.5 12.5a9.5 9.5 0 0 1 13 0M8.6 16a5 5 0 0 1 6.8 0"/><circle cx="12" cy="19.3" r=".6"/>',
   apps: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M7 6.5h.01M10 6.5h.01"/>',
   troubleshoot: '<path d="M14.7 6.3a4 4 0 0 0-5.3 5.3L3.5 17.5l3 3 5.9-5.9a4 4 0 0 0 5.3-5.3l-2.6 2.6-2.3-.7-.7-2.3z"/>',
+  knowledge: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5zM4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5"/>',
   tool: '<path d="m4 17 6-6-6-6M12 19h8"/>',
   route: '<path d="M5 4v8a4 4 0 0 0 4 4h10M15 12l4 4-4 4"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
@@ -45,7 +46,7 @@ const suggestions = () => {
     { tag: 'AUTO', mode: 'auto', text: 'What is using the most memory on this machine right now?' },
     { tag: 'TROUBLESHOOT', mode: 'troubleshoot', text: 'This machine feels slow. Find out why.' },
     { tag: 'SERVICES', mode: 'services', text: win ? 'Are any automatic services stopped that should be running?' : 'Are any services in a failed state?' },
-    { tag: 'AUTO', mode: 'auto', text: 'What does a DNS cache flush do, and when should I use one?' },
+    { tag: 'KNOWLEDGE', mode: 'knowledge', text: 'What is our procedure when a backup job fails?' },
   ];
 };
 
@@ -263,7 +264,8 @@ function approvalPanel(seg) {
 function toolEl(seg) {
   const root = el('div', 'step tool');
   const args = Object.entries(seg.args || {}).map(([k, v]) => `${esc(k)}=${esc(JSON.stringify(v))}`).join(', ');
-  root.innerHTML = `<button class="step-row" type="button" aria-expanded="false">${svg('tool', 'ico')}<span class="sig"><b>${esc(seg.name)}</b>(${args})</span><span class="chip host" hidden></span>${seg.auto ? '<span class="chip auto">AUTO</span>' : ''}<span class="chip wait">…</span><span class="ms"></span>${svg('chev', 'chev')}</button><div class="ap-slot"></div><div class="step-body"></div>`;
+  if (seg.name === KB_TOOL) root.classList.add('kb');
+  root.innerHTML = `<button class="step-row" type="button" aria-expanded="false">${svg(seg.name === KB_TOOL ? 'knowledge' : 'tool', 'ico')}<span class="sig"><b>${esc(seg.name)}</b>(${args})</span><span class="chip host" hidden></span>${seg.auto ? '<span class="chip auto">AUTO</span>' : ''}<span class="chip wait">…</span><span class="ms"></span>${svg('chev', 'chev')}</button><div class="ap-slot"></div><div class="step-body"></div>`;
   const chip = root.querySelector('.chip.wait');
   const ms = root.querySelector('.ms');
   const slot = root.querySelector('.ap-slot');
@@ -285,6 +287,13 @@ function toolEl(seg) {
     chip.className = 'chip ' + (unverified ? 'confirm' : ok ? 'allow' : 'deny');
     chip.textContent = unverified ? 'UNVERIFIED' : (seg.approval ? CHIP_BY_STATE[seg.approval.state] : null) || r.decision || 'ERROR';
     ms.textContent = r.elapsed_ms != null ? `${r.elapsed_ms}ms` : '';
+    if (seg.name === KB_TOOL && ok) {
+      const kr = r.result || {};
+      chip.className = 'chip ' + (!kr.found ? 'wait' : kr.level === 'low' ? 'confirm' : 'allow');
+      chip.textContent = !kr.found ? 'NO MATCH' : kr.level === 'low' ? 'LOOSE MATCH' : `${(kr.results || []).length} SOURCE${(kr.results || []).length === 1 ? '' : 'S'}`;
+      body.innerHTML = kbResultHtml(kr);
+      return;
+    }
     body.innerHTML = (r.result ? `<pre>${jsonHL(r.result)}</pre>` : '') + (r.error ? `<div class="err">${esc(r.error)}</div>` : '');
     if (!ok && !seg.approval) root.classList.add('open');
   };
@@ -292,7 +301,75 @@ function toolEl(seg) {
   return { root, update, slot };
 }
 
+/* ---------------- knowledge base: excerpts, citations, sources ---------------- */
+
+const KB_TOOL = 'search_knowledge_base';
+const pct = (x) => (x == null ? '' : Math.round(x * 100) / 100);
+
+/** Every excerpt the model was given this turn (numbered across the turn by the server). */
+function sourcesOf(item) {
+  if (item.sources?.length) return item.sources;
+  const out = [];
+  for (const s of item.segments || []) {
+    if (s.kind !== 'tool' || s.name !== KB_TOOL) continue;
+    for (const r of s.res?.result?.results || []) if (!r.repeat_of && !out.some((x) => x.n === r.n)) out.push(r);
+  }
+  return out;
+}
+
+/** [n] in the answer -> a clickable citation chip (never inside code). Unknown numbers are flagged. */
+function cites(html, sources) {
+  if (!sources?.length) return html;
+  const known = new Set(sources.map((x) => x.n));
+  return html.split(/(<pre[\s\S]*?<\/pre>|<code>[\s\S]*?<\/code>)/).map((part, i) => (i % 2 ? part
+    : part.replace(/\[(\d{1,2})\](?![^<]*<\/a>)/g, (m, n) => (known.has(+n)
+      ? `<button type="button" class="cite" data-n="${n}" title="${esc(sources.find((x) => x.n === +n).doc)}">${n}</button>`
+      : `<span class="cite bad" title="No excerpt [${n}] was given to the model">${n}?</span>`)))).join('');
+}
+
+function srcHtml(s, open = false) {
+  const where = `<b>${esc(s.doc)}</b> › ${esc(s.heading)}`;
+  const meta = [s.page ? `p. ${s.page}` : '', s.score != null ? `match ${pct(s.score)}` : ''].filter(Boolean).join(' · ');
+  return `<div class="src${open ? ' open' : ''}" data-n="${s.n}">
+    <button type="button" class="src-row"><span class="src-n">${s.n}</span><span class="src-t">${where}</span><span class="src-meta">${esc(meta)}</span>${svg('chev', 'chev')}</button>
+    <div class="src-body"><div class="src-text">${esc(s.text || '')}</div>
+      <div class="src-foot"><span>${esc(s.file || '')}</span>${s.doc_id ? `<button type="button" class="linkish src-open" data-doc="${s.doc_id}" data-section="${s.section_id ?? ''}">Open document</button>` : ''}</div></div>
+  </div>`;
+}
+
+/** Body of a search_knowledge_base tool row: the excerpts as the operator should read them (not JSON). */
+function kbResultHtml(r) {
+  if (!r) return '';
+  const t = r.timings?.total_ms != null ? `<span class="kb-t">${Math.round(r.timings.total_ms)} ms${r.reranker ? ' · reranked' : ''}</span>` : '';
+  if (!r.found) {
+    const near = (r.closest || []).slice(0, 3).map((c) => `<li>${esc(c.doc)} › ${esc(c.heading)} <span class="kb-t">match ${pct(c.dense)}</span></li>`).join('');
+    return `<div class="kb-res none"><div class="kb-res-head">${esc(r.message || 'No matching document.')} ${t}</div>${near ? `<div class="kb-near">Closest, not relevant enough:<ul>${near}</ul></div>` : ''}</div>`;
+  }
+  const low = r.level === 'low' ? '<div class="kb-low">Loose match: the model was told to use these only if they really answer the question.</div>' : '';
+  const items = (r.results || []).map((x) => (x.repeat_of ? `<div class="kb-rep">[${x.n}] ${esc(x.doc)} › ${esc(x.heading)} — already shown above</div>` : srcHtml(x))).join('');
+  return `<div class="kb-res">${low}<div class="kb-res-head">${(r.results || []).length} excerpt${(r.results || []).length === 1 ? '' : 's'} given to the model ${t}</div>${items}</div>`;
+}
+
+function sourcesEl(item) {
+  const srcs = sourcesOf(item);
+  if (!srcs.length) return null;
+  const cited = new Set(item.citations?.cited || []);
+  const used = srcs.filter((x) => cited.has(x.n));
+  const rest = srcs.filter((x) => !cited.has(x.n));
+  const n = el('div', 'sources');
+  n.innerHTML = `<div class="src-head">${svg('knowledge')}Sources <small>${used.length ? `${used.length} cited` : 'none cited'} · verbatim from your documents</small></div>`
+    + used.map((x) => srcHtml(x)).join('')
+    + (rest.length ? `<div class="src-sub">${used.length ? 'Also retrieved, not cited' : 'Retrieved'}</div>` + rest.map((x) => srcHtml(x)).join('') : '');
+  return n;
+}
+
 const tsName = (d) => toolset(d)?.name || d;
+function kbNote(kb) {
+  if (!kb) return '';
+  if (kb.error) return ` · knowledge base: ${esc(kb.error)}`;
+  if (kb.found && kb.level === 'low') return ' · knowledge base: loose match, not used';
+  return kb.found ? '' : ' · knowledge base: no matching document';
+}
 function routeEl(seg) {
   if (seg.via !== 'router') {             // stage 2 fallback: the model asked for more tools itself
     const names = seg.domains.map(tsName).join(', ');
@@ -308,14 +385,15 @@ function routeEl(seg) {
     + (seg.context ? '\nShort follow-up: routed together with the previous request' : '');
   const tail = `<span class="rt-ms">${seg.ms} ms</span>`;
   if (!seg.domains.length) {
-    n.innerHTML = `${svg('route')}<span>Router · no tools needed${kept.length ? ` · ${esc(kept.map(tsName).join(', '))} still loaded` : ''}</span>${tail}`;
+    n.innerHTML = `${svg('route')}<span>Router · no tools needed${kept.length ? ` · ${esc(kept.map(tsName).join(', '))} still loaded` : ''}${kbNote(seg.kb)}</span>${tail}`;
     return n;
   }
   const names = seg.domains.map((d) => `<b>${esc(tsName(d))}</b>${seg.new && !seg.new.includes(d) ? ' (already loaded)' : ''}`).join(', ');
-  n.innerHTML = `${svg('route')}<span>Routed to ${names} · ${esc(seg.tools.join(', '))}${seg.context ? ' · from context' : ''}</span>${tail}`;
+  n.innerHTML = `${svg('route')}<span>Routed to ${names} · ${esc(seg.tools.join(', '))}${seg.context ? ' · from context' : ''}${kbNote(seg.kb)}</span>${tail}`;
   return n;
 }
 const noticeEl = (seg) => el('div', 'notice', esc(seg.text));
+const kbCheckEl = (seg) => el('div', 'route', `${svg('knowledge')}<span>Knowledge base${kbNote(seg.kb) || ' · checked'}${seg.kb?.ms != null ? '' : ''}</span>${seg.kb?.ms != null ? `<span class="rt-ms">${seg.kb.ms} ms</span>` : ''}`);
 const proseEl = (seg, live) => { const n = el('div', 'prose' + (live ? ' caret' : '')); n.innerHTML = md(seg.text); return n; };
 
 function metaEl(item) {
@@ -323,6 +401,13 @@ function metaEl(item) {
   const n = el('div', 'meta');
   if (!s) return n;
   const parts = [];
+  const nsrc = sourcesOf(item).length;
+  const cit = item.citations;
+  if (nsrc && cit) {
+    if (cit.invalid?.length) parts.push(`<span class="ungrounded">⚠ cites [${cit.invalid.join('], [')}] which was not retrieved</span>`);
+    else if (cit.cited?.length) parts.push(`<span class="grounded">✓ ${cit.cited.length} source${cit.cited.length > 1 ? 's' : ''} cited</span>`);
+    else parts.push('<span class="ungrounded">⚠ excerpts retrieved but none cited</span>');
+  }
   if (item.evidence > 0) parts.push(`<span class="grounded">✓ grounded · ${item.evidence} tool result${item.evidence > 1 ? 's' : ''}</span>`);
   else if (item.decided > 0) parts.push('<span class="grounded">✓ based on a definitive tool response</span>');
   else if (item.scope) parts.push('<span class="ungrounded">⚠ not verified by a tool</span>');
@@ -342,13 +427,23 @@ const SEG_RENDER = {
   tool: (s) => toolEl(s).root,
   route: routeEl,
   notice: noticeEl,
+  kbcheck: kbCheckEl,
   text: (s) => proseEl(s, false),
 };
 
 function agentStaticEl(item) {
   const { m, body } = agentShell(item);
   if (item.id) m.dataset.id = item.id;
-  for (const seg of item.segments) { const f = SEG_RENDER[seg.kind]; if (f) body.append(f(seg)); }
+  const srcs = sourcesOf(item);
+  for (const seg of item.segments) {
+    const f = SEG_RENDER[seg.kind];
+    if (!f) continue;
+    const node = f(seg);
+    if (seg.kind === 'text' && srcs.length) node.innerHTML = cites(node.innerHTML, srcs);
+    body.append(node);
+  }
+  const se = sourcesEl(item);
+  if (se) body.append(se);
   if (item.error) body.append(el('div', 'alert', `<b>Error</b> · ${esc(item.error)}`));
   if (item.interrupted) body.append(el('div', 'meta', 'stopped'));
   if (item.stats) body.append(metaEl(item));
@@ -403,7 +498,7 @@ class LiveView {
       follow(() => { v.body.append(text); v.body.scrollTop = 1e9; });
     } else if (seg.kind === 'text' && !this.pendingRender.has(i)) {
       this.pendingRender.add(i);
-      requestAnimationFrame(() => { this.pendingRender.delete(i); follow(() => { v.root.innerHTML = md(seg.text); }); });
+      requestAnimationFrame(() => { this.pendingRender.delete(i); follow(() => { v.root.innerHTML = cites(md(seg.text), sourcesOf(this.item)); }); });
     }
   }
   set(i, data) {
@@ -412,7 +507,7 @@ class LiveView {
     for (const k of Object.keys(seg)) if (!(k in data)) delete seg[k];
     Object.assign(seg, structuredClone(data));            // same object the element closes over
     if (seg.kind === 'thinking') { v.setLabel(); if (seg.done) v.close(); }
-    else if (seg.kind === 'text') { v.root.classList.remove('caret'); follow(() => { v.root.innerHTML = md(seg.text); }); }
+    else if (seg.kind === 'text') { v.root.classList.remove('caret'); follow(() => { v.root.innerHTML = cites(md(seg.text), sourcesOf(this.item)); }); }
     else if (seg.kind === 'tool') { follow(() => v.update()); this.wireApproval(seg, v); }
   }
   tick() {
@@ -613,6 +708,12 @@ function renderHint() {
   if (state.model && !caps().includes('tools')) { hint.textContent = 'this model can’t call tools'; return; }
   const card = toolset(state.mode);
   const changes = card && toolsIn([card.id]).some((t) => t.risk !== 'R0');
+  if (card?.id === 'knowledge' && state.kb) {
+    const k = state.kb;
+    hint.textContent = !k.indexed ? 'Knowledge · the knowledge base is empty' : !k.searchable ? 'Knowledge · every document is turned off'
+      : `Knowledge · answers only from your documents · searching ${k.searchable === k.indexed ? `all ${k.indexed}` : `${k.searchable} of ${k.indexed}`}`;
+    return;
+  }
   hint.textContent = card
     ? `${card.name} · ${card.tools.length} tool${card.tools.length > 1 ? 's' : ''} · evidence required${changes ? ' · changes need approval' : ''}`
     : 'Auto · the router picks the tools';
@@ -1207,6 +1308,7 @@ function onTelemetry(t) {
   renderPill(t);
   renderFleetPill(t.fleet);
   renderAppsPill(t.apps);
+  renderKbSide(t.kb);
   if (state.monitorOpen) { renderMonitor(t); renderFleet(t.fleet); renderApps(t.apps); }
 }
 
@@ -1230,6 +1332,215 @@ function setMonitor(open) {
 $('#monPill').onclick = () => setMonitor(!state.monitorOpen);
 $('#monMin').onclick = () => setMonitor(false);
 
+/* ---------------- knowledge base manager ---------------- */
+
+const kdlg = $('#kbDialog');
+let kbData = null;
+let kbTimer = null;
+const KB_STATUS = { indexed: ['ok', 'INDEXED'], indexing: ['warn', 'INDEXING'], queued: ['warn', 'QUEUED'], failed: ['bad', 'FAILED'], excluded: ['', 'EXCLUDED'] };
+const ago = (t) => { if (!t) return '—'; const s = Date.now() / 1000 - t; return s < 60 ? 'just now' : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : new Date(t * 1000).toLocaleDateString(); };
+const fileName = (p) => String(p).split(/[\\/]/).pop();
+
+function renderKbSide(k) {
+  if (!k) return;
+  const sub = $('#kbSideSub'), led = $('#kbSideLed');
+  state.kb = k;
+  const off = (k.searchable ?? k.indexed) < k.indexed;
+  sub.textContent = k.indexing ? `indexing… ${k.indexed}/${k.docs}` : k.docs ? (off ? `${k.searchable} of ${k.indexed} documents in use` : `${k.indexed} documents · ${k.chunks} chunks`) + (k.failed ? ` · ${k.failed} failed` : '') : 'empty · click to add documents';
+  led.className = 'led ' + (k.indexing ? 'led-warn pulse' : k.failed ? 'led-bad' : !k.searchable && k.indexed ? 'led-warn' : k.indexed ? 'led-ok' : '');
+  if (state.mode === 'knowledge') renderHint();
+  if (kdlg.open && kbData && k.changed !== kbData.summary.changed) loadKb();
+}
+
+async function loadKb() {
+  try {
+    const r = await fetch('/api/kb');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    kbData = await r.json();
+  } catch (err) { $('#kbStats').textContent = `Knowledge base unavailable: ${err.message}`; return; }
+  const k = kbData;
+  const s = k.summary;
+  const rr = k.reranker;
+  const rrText = !rr ? 'no reranker' : rr.state === 'ready' ? `reranker ${rr.name}` : rr.state === 'downloading' ? `downloading reranker ${Math.round((rr.progress || 0) * 100)}%` : `reranker ${rr.state}${rr.error ? ` (${rr.error})` : ''}`;
+  const use = s.searchable < s.indexed ? ` · searching ${s.searchable} of ${s.indexed}` : '';
+  $('#kbStats').textContent = `${s.indexed} of ${s.docs} documents indexed${use} · ${s.sections} sections · ${s.chunks} chunks · embeddings ${k.embedding_model} · ${rrText}`;
+  const p = k.progress || {};
+  $('#kbProgress').hidden = !(p.state === 'indexing' || s.queued);
+  $('#kbProgressText').textContent = p.file ? `Indexing ${fileName(p.file)} · ${p.step || ''}${s.queued ? ` · ${s.queued} queued` : ''}` : `${s.queued} file(s) queued`;
+  $('#kbFolders').innerHTML = k.folders.map((f) => `<li><span class="led ${f.exists ? 'led-ok' : 'led-bad'}"></span><span class="kf-path" title="${esc(f.path)}">${esc(f.path)}</span><span class="kf-meta">${f.builtin ? 'uploads · built in' : ''}${f.exists ? '' : ' · not reachable'} · ${f.documents} docs</span>${f.builtin ? '' : `<button type="button" class="s-del" data-folder="${esc(f.path)}" aria-label="Remove folder"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>`}</li>`).join('');
+  $('#kbSamples').hidden = !(k.samples && !k.documents.length);
+  const docs = k.documents;
+  $('#kbDocs').innerHTML = docs.length ? docs.map((d) => {
+    const [cls, label] = KB_STATUS[d.status] || ['', d.status.toUpperCase()];
+    const usable = d.status === 'indexed' || d.status === 'indexing' || d.status === 'queued';
+    const toggle = d.status === 'excluded' ? '' : `<label class="sw" title="${d.enabled ? 'Used in answers. Click to turn off (stays indexed).' : 'Turned off: not searched. Click to turn on.'}"><input type="checkbox" class="kd-on" ${d.enabled ? 'checked' : ''} ${usable || d.status === 'failed' ? '' : 'disabled'} aria-label="Use ${esc(d.title || fileName(d.path))} in answers"><span></span></label>`;
+    return `<tr data-id="${d.id}" class="${d.status}${d.enabled ? '' : ' off'}">
+      <td class="kd-sw">${toggle}</td>
+      <td><button type="button" class="linkish kd-open" title="${esc(d.path)}">${esc(d.title || fileName(d.path))}</button><small>${esc(fileName(d.path))}${d.pages ? ` · ${d.pages} pages` : ''}</small>${d.error ? `<div class="kd-err">${esc(d.error)}</div>` : ''}</td>
+      <td class="n">${d.sections || '—'}<small>${d.chunks ? `${d.chunks} chunks` : ''}</small></td>
+      <td><span class="app-state ${cls === 'ok' ? 'up' : cls === 'warn' ? 'degraded' : cls === 'bad' ? 'down' : 'unknown'}">${label}</span></td>
+      <td class="n">${ago(d.indexed_at)}</td>
+      <td class="kd-act">${d.status === 'excluded' ? '<button type="button" class="btn ghost xs kd-include">Include</button>'
+        : `${docs.length > 1 ? '<button type="button" class="btn ghost xs kd-only" title="Search only this document (turns the others off)">Only this</button>' : ''}<button type="button" class="btn ghost xs kd-reindex" title="Re-index">Re-index</button><button type="button" class="btn ghost xs danger kd-remove" title="Remove from the knowledge base">Remove</button>`}</td></tr>`;
+  }).join('') : '<tr><td colspan="6" class="kd-empty">No documents yet. Drop files above, add a folder, or add the sample runbooks to try it out.</td></tr>';
+  $('#kbAllOn').hidden = !docs.some((d) => !d.enabled && d.status !== 'excluded');
+  renderKbHow(k);
+}
+
+function renderKbHow(k) {
+  const st = k.settings;
+  $('#kbHow').innerHTML = `
+    <ol class="kb-steps">
+      <li><b>Ingest.</b> Each file is split by its own headings into <i>sections</i> (the passages the model reads, at most ${st.parent_max_tokens} tokens; numbered procedures are never cut in half) and smaller <i>chunks</i> (~${st.child_tokens} tokens) prefixed with “Document › Heading” for searching.</li>
+      <li><b>Search two ways.</b> Meaning: <code>${esc(k.embedding_model)}</code> embeddings, exact cosine over every chunk. Words: SQLite FTS5 BM25, so error codes, service names and paths match exactly; service names are also expanded (“Windows Update” ↔ “wuauserv”).</li>
+      <li><b>Fuse and rerank.</b> Reciprocal Rank Fusion, then a cross-encoder (${esc(k.reranker?.name || 'none')}) reorders the best candidates.</li>
+      <li><b>Decide if anything is relevant.</b> Best match ≥ ${st.min_score}: used automatically. ${st.weak_score}–${st.min_score}: a loose match, only used when you ask the knowledge base directly, with a caution. Below: “the knowledge base does not cover this” — no procedure is invented.</li>
+      <li><b>Answer with citations.</b> At most ${st.max_passages} whole sections (${st.budget_tokens} tokens) go to the model, which must cite them as [1], [2]. Agentica checks every citation and shows the passages verbatim under the answer.</li>
+    </ol>
+    <p class="dlg-sub">Thresholds were calibrated on a labelled benchmark (<code>tests/kb_eval.py</code>). Everything runs on this PC; documents never leave it. ${k.searches} searches so far, ${k.avg_ms} ms on average.</p>`;
+}
+
+async function openKb(docId = null, sectionId = null) {
+  if (!kdlg.open) kdlg.showModal();
+  setKbTab('docs');
+  await loadKb();
+  clearInterval(kbTimer);
+  kbTimer = setInterval(() => { if (!kdlg.open) { clearInterval(kbTimer); return; } if ((kbData?.summary?.indexing) || kbData?.reranker?.state === 'downloading') loadKb(); }, 1500);
+  if (docId) showKbDoc(docId, sectionId);
+}
+$('#btnKb').onclick = () => { openKb(); closeDrawer(); };
+$('#kbClose').onclick = () => kdlg.close();
+
+function setKbTab(tab) {
+  kdlg.querySelectorAll('.kb-tab').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === tab)));
+  kdlg.querySelectorAll('.kb-pane').forEach((p) => (p.hidden = p.dataset.pane !== tab));
+  if (tab === 'search') $('#kbQuery').focus();
+}
+kdlg.querySelectorAll('.kb-tab').forEach((b) => (b.onclick = () => setKbTab(b.dataset.tab)));
+
+function kbMsg(text, cls = '') { const m = $('#kbMsg'); m.className = 'dlg-msg ' + cls; m.textContent = text; }
+
+async function kbCall(method, url, body) {
+  const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+  return d;
+}
+
+async function uploadFiles(files) {
+  const list = [...files];
+  let ok = 0;
+  for (const [i, f] of list.entries()) {
+    kbMsg(`Uploading ${f.name} (${i + 1}/${list.length})…`);
+    try {
+      const r = await fetch(`/api/kb/upload?name=${encodeURIComponent(f.name)}`, { method: 'POST', body: f });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+      ok++;
+    } catch (err) { kbMsg(`${f.name}: ${err.message}`, 'bad'); }
+  }
+  if (ok) kbMsg(`${ok} file${ok > 1 ? 's' : ''} uploaded; indexing in the background.`, 'good');
+  loadKb();
+}
+$('#kbPick').onclick = () => $('#kbFile').click();
+$('#kbFile').onchange = (e) => { uploadFiles(e.target.files); e.target.value = ''; };
+const drop = $('#kbDrop');
+['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', (e) => { if (e.dataTransfer?.files?.length) uploadFiles(e.dataTransfer.files); });
+
+$('#kbFolderForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const path = $('#kbFolderPath').value.trim();
+  if (!path) return;
+  kbMsg('Adding folder and scanning…');
+  try { const d = await kbCall('POST', '/api/kb/folders', { path }); kbMsg(`Watching ${d.path}`, 'good'); $('#kbFolderPath').value = ''; }
+  catch (err) { kbMsg(err.message, 'bad'); }
+  loadKb();
+});
+$('#kbFolders').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-folder]');
+  if (!b) return;
+  try { const d = await kbCall('DELETE', `/api/kb/folders?path=${encodeURIComponent(b.dataset.folder)}`); kbMsg(`Folder removed; ${d.removed_documents} document(s) taken out of the index.`, 'good'); }
+  catch (err) { kbMsg(err.message, 'bad'); }
+  loadKb();
+});
+$('#kbSamples').onclick = async () => {
+  try { const d = await kbCall('POST', '/api/kb/samples'); kbMsg(`${d.copied} sample runbooks added; indexing…`, 'good'); } catch (err) { kbMsg(err.message, 'bad'); }
+  loadKb();
+};
+$('#kbReindexAll').onclick = async () => {
+  try { const d = await kbCall('POST', '/api/kb/reindex', {}); kbMsg(`${d.queued} document(s) queued for re-indexing.`, 'good'); } catch (err) { kbMsg(err.message, 'bad'); }
+  loadKb();
+};
+$('#kbDocs').addEventListener('click', async (e) => {
+  const tr = e.target.closest('tr[data-id]');
+  if (!tr) return;
+  const id = +tr.dataset.id;
+  try {
+    if (e.target.closest('.kd-open')) { showKbDoc(id); return; }
+    if (e.target.closest('.kd-sw')) return;                                   // handled by the change event
+    if (e.target.closest('.kd-only')) { await kbCall('POST', `/api/kb/documents/${id}/enabled`, { only: true }); kbMsg('Only this document is searched now. "Turn all on" undoes it.', 'good'); }
+    if (e.target.closest('.kd-reindex')) { await kbCall('POST', '/api/kb/reindex', { id }); kbMsg('Queued for re-indexing.', 'good'); }
+    if (e.target.closest('.kd-remove')) { const d = await kbCall('DELETE', `/api/kb/documents/${id}`); kbMsg(d.deleted ? 'Uploaded file deleted.' : 'Excluded from search (the file stays in its folder).', 'good'); }
+    if (e.target.closest('.kd-include')) { await kbCall('POST', `/api/kb/documents/${id}/include`); kbMsg('Included again; indexing…', 'good'); }
+  } catch (err) { kbMsg(err.message, 'bad'); }
+  loadKb();
+});
+
+$('#kbDocs').addEventListener('change', async (e) => {
+  const box = e.target.closest('.kd-on');
+  if (!box) return;
+  const id = +box.closest('tr').dataset.id;
+  box.disabled = true;
+  try {
+    const sm = await kbCall('POST', `/api/kb/documents/${id}/enabled`, { enabled: box.checked });
+    kbMsg(box.checked ? 'Turned on: used in answers again.' : `Turned off: not searched (still indexed). Searching ${sm.searchable} of ${sm.indexed} documents.`, 'good');
+    renderKbSide(sm);
+  } catch (err) { box.checked = !box.checked; kbMsg(err.message, 'bad'); }
+  loadKb();
+});
+$('#kbAllOn').onclick = async () => {
+  try { const sm = await kbCall('POST', '/api/kb/enable-all'); kbMsg('Every document is used in answers again.', 'good'); renderKbSide(sm); } catch (err) { kbMsg(err.message, 'bad'); }
+  loadKb();
+};
+
+async function showKbDoc(id, sectionId = null) {
+  const view = $('#kbDocView');
+  view.hidden = false;
+  view.innerHTML = '<div class="working"><span class="scan"></span><span>Loading…</span></div>';
+  try {
+    const d = await kbCall('GET', `/api/kb/documents/${id}`);
+    view.innerHTML = `<div class="kv-head"><div><b>${esc(d.title || fileName(d.path))}</b><small>${esc(d.path)}</small></div>
+        <span class="fh-right"><a class="btn ghost xs" href="/api/kb/documents/${id}/file" target="_blank" rel="noopener">Original file</a><button type="button" class="icon-btn sm kv-close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></span></div>
+      <p class="dlg-sub">As indexed: ${d.sections_list.length} sections. This is exactly the text the agent can quote.</p>
+      ${d.sections_list.map((x) => `<div class="kv-sec${x.id === sectionId ? ' hit' : ''}" data-section="${x.id}"><div class="kv-h">${esc(x.heading)}<small>${x.tokens} tokens · ${x.chunks} chunk${x.chunks > 1 ? 's' : ''}${x.page ? ` · p. ${x.page}` : ''}</small></div><div class="src-text">${esc(x.text)}</div></div>`).join('')}`;
+    view.querySelector('.kv-close').onclick = () => { view.hidden = true; };
+    const hit = view.querySelector('.kv-sec.hit') || view;
+    hit.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  } catch (err) { view.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+}
+
+$('#kbSearchForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const query = $('#kbQuery').value.trim();
+  if (!query) return;
+  const out = $('#kbSearchOut');
+  out.innerHTML = '<div class="working"><span class="scan"></span><span>Searching…</span></div>';
+  try {
+    const r = await kbCall('POST', '/api/kb/search', { query, mode: $('#kbMode').value, rerank: $('#kbRerank').checked });
+    const t = r.timings || {};
+    const verdict = !r.found ? '<span class="app-state down">NOT FOUND</span>' : r.level === 'low' ? '<span class="app-state degraded">LOOSE MATCH</span>' : '<span class="app-state up">FOUND</span>';
+    const timing = ['embed_ms', 'bm25_ms', 'rerank_ms', 'total_ms'].filter((k) => t[k] != null).map((k) => `${k.replace('_ms', '')} ${Math.round(t[k])} ms`).join(' · ');
+    const rows = (r.ranked || []).slice(0, 12).map((x, i) => `<tr class="${(r.results || []).some((y) => y.section_id === x.section_id) ? 'sel' : ''}"><td class="n">${i + 1}</td><td>${esc(x.doc)} › ${esc(x.heading)}</td><td class="n">${x.dense?.toFixed(3) ?? '—'}</td><td class="n">${x.rerank ?? '—'}</td><td class="n">${x.rrf?.toFixed(4) ?? '—'}</td></tr>`).join('');
+    out.innerHTML = `<div class="ks-verdict">${verdict}<span>best match ${r.confidence ?? '—'}</span><span class="kb-t">${esc(timing)}</span></div>
+      <div class="kb-sub-head"><span>What the agent receives</span></div>
+      ${r.found ? kbResultHtml({ ...r, timings: null }) : `<div class="kb-res none"><div class="kb-res-head">${esc(r.message || 'Nothing relevant')}: the agent is told the knowledge base does not cover this.</div></div>`}
+      <div class="kb-sub-head"><span>All candidates</span><small>highlighted = given to the agent</small></div>
+      <div class="kb-docs-wrap"><table class="kb-docs ks-table"><thead><tr><th>#</th><th>Section</th><th>cosine</th><th>rerank</th><th>RRF</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  } catch (err) { out.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+});
+
 /* ---------------- chrome ---------------- */
 
 const app = $('#app');
@@ -1245,6 +1556,22 @@ $('#btnTheme').onclick = () => {
   document.documentElement.dataset.theme = next;
   try { localStorage.setItem('agentica.theme', next); } catch { /* storage unavailable */ }
 };
+document.addEventListener('click', (e) => {
+  const row = e.target.closest('.src-row');
+  if (row) { row.parentElement.classList.toggle('open'); return; }
+  const open = e.target.closest('.src-open');
+  if (open) { openKb(+open.dataset.doc, open.dataset.section ? +open.dataset.section : null); return; }
+  const c = e.target.closest('.cite[data-n]');
+  if (c) {
+    const msg = c.closest('.msg');
+    const src = msg?.querySelector(`.sources .src[data-n="${c.dataset.n}"]`) || msg?.querySelector(`.src[data-n="${c.dataset.n}"]`);
+    if (src) {
+      src.classList.add('open', 'flash');
+      src.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      setTimeout(() => src.classList.remove('flash'), 1200);
+    }
+  }
+});
 logEl.addEventListener('click', (e) => {
   const b = e.target.closest('.code-copy');
   if (!b) return;
@@ -1259,7 +1586,7 @@ document.addEventListener('keydown', (e) => {
     if (k === 'm') { e.preventDefault(); setMonitor(!state.monitorOpen); }
   }
   if (e.key === 'Escape') {
-    if (dlg.open || cdlg.open || adlg.open) return;    // dialogs close themselves
+    if (dlg.open || cdlg.open || adlg.open || $('#kbDialog').open) return;    // dialogs close themselves
     if (state.busy) cancelRun();
     closeDrawer();
   }
@@ -1281,6 +1608,7 @@ document.addEventListener('keydown', (e) => {
   });
   setInterval(loadModels, 15000);
   loadMachines(); setInterval(loadMachines, 15000);
+  fetch('/api/health').then((r) => r.json()).then((h) => renderKbSide(h.kb)).catch(() => {});
   startTelemetry();
   input.focus();
 })();

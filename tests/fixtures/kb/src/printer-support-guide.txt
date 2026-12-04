@@ -1,0 +1,32 @@
+PRINTER SUPPORT GUIDE
+=====================
+
+The print server is PRN-01. Every office printer is shared from PRN-01 and deployed to users by Group Policy.
+
+PRINTER SHOWS AS OFFLINE
+
+1. Check the printer's own display for an error such as a paper jam, an open tray or empty toner.
+2. Look up the printer's IP address in the DHCP reservations and ping it.
+3. If it answers but still shows offline, open the printer's port settings on PRN-01 and make sure SNMP status is disabled for that port, then refresh.
+4. If it does not answer, power-cycle the printer and check its network cable.
+
+CLEARING A STUCK PRINT QUEUE
+
+Use this when documents are stuck and deleting them from the queue window does nothing.
+
+1. On PRN-01, stop the Print Spooler service: net stop spooler
+2. Delete all files in C:\Windows\System32\spool\PRINTERS
+3. Start the service again: net start spooler
+4. Ask users to print again. Every job that was queued on the server is lost.
+
+ADDING A PRINTER FOR A USER
+
+Printers are mapped by Group Policy per location. Add the user to the Active Directory group PRN-<location>-<printer>, for example PRN-HQ2-Finance. The printer appears after the user signs out and in again, or after running gpupdate /force.
+
+INSTALLING OR UPDATING DRIVERS
+
+Drivers are installed only on PRN-01, using the manufacturer's universal (Type 4) driver. Users cannot install printer drivers themselves because Point and Print restrictions are enforced. Never install the manufacturer's full software suite on the print server.
+
+SCAN TO EMAIL DOES NOT WORK
+
+Multifunction printers send scans through the SMTP relay smtp-relay.internal on port 25 without authentication. The relay only accepts printers whose IP address is on its allow list, so a printer that received a new address must be added to the list again.

@@ -8,6 +8,9 @@ data/
 # Test scratch databases
 tests/.tmp/
 tests/.tmp_halluc/
+tests/.tmp_kb/
+tests/.tmp_kb_agent/
+tests/fixtures/kb/out/
 
 # Environment / secrets
 .env
